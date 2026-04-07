@@ -1,0 +1,28 @@
+body {
+  background: linear-gradient(to bottom left, #ffffff, #ffc0cb);
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  font-family: Arial, sans-serif;
+}
+
+/* Navbar with same gradient */
+.navbar {
+  background: linear-gradient(to bottom right, #ffffff, #ffc0cb) !important;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+}
+
+/* Optional: make text a bit darker for contrast */
+.navbar-brand {
+  color: #b30059 !important; /* dark pink/magenta for readability */
+}
+
+/* Card slightly transparent to match gradient */
+.card {
+  background-color: rgba(255, 255, 255, 0.85);
+}
+
+.responsive-title {
+  font-size: clamp(14px, 4vw, 28px);
+  white-space: nowrap;
+}

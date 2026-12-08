@@ -1,109 +1,111 @@
-from flask import Flask, render_template, request, send_file
-import pandas as pd
-import re
-from openpyxl import load_workbook
-from openpyxl.styles import Font, Alignment
-import os
 
-app = Flask(__name__)
-UPLOAD_FOLDER = "uploads"
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+        # Use a unique filename so simultaneous uploads do not overwrite each other.
+        filepath = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}_{filename}")
+        uploaded_file.save(filepath)
 
-# ===================== PHONE CLEANER =====================
-def clean_phone_number(phone):
-    if pd.isna(phone):
-        return ""
-    phone = str(phone).strip()
-    if phone.endswith(".0"):
-        phone = phone[:-2]
-    phone = re.sub(r"[()\s-]", "", phone)
-    if phone.startswith("+233"):
-        phone = "0" + phone[4:]
-    elif phone.startswith("233"):
-        phone = "0" + phone[3:]
-    if len(phone) == 9 and not phone.startswith("0"):
-        phone = "0" + phone
-    if not re.fullmatch(r"0\d{9}", phone):
-        return ""
-    return phone
+        try:
+            df = read_sales_excel(filepath)
+        except Exception as error:
+            app.logger.exception("Excel file could not be read")
+            return f"We could not read this Excel file. Please check that it is a valid workbook. Details: {error}", 400
 
-# ===================== ROUTES =====================
-@app.route("/", methods=["GET", "POST"])
-def index():
-    if request.method == "POST":
-        if "file" not in request.files:
-            return "No file uploaded", 400
-        file = request.files["file"]
-        if file.filename == "":
-            return "No selected file", 400
+        if df.empty:
+            return "The Excel worksheet contains no sales records.", 400
 
-        # Save uploaded file
-        filepath = os.path.join(UPLOAD_FOLDER, file.filename)
-        file.save(filepath)
+        amount_column = find_column(
+            df,
+            ["Amount", "Total", "Subtotal", "Grand Total", "Total Sales",
+             "Sales Amount", "Net Amount", "Order Total", "Total Amount"],
+        )
 
-        # Process Excel
-        df = pd.read_excel(filepath, dtype=str)
-        df.columns = df.columns.str.strip()
+        if amount_column is None:
+            headings = ", ".join(str(column) for column in df.columns)
+            return (
+                "We could not identify the sales amount column. "
+                f"Headings found in your file: {headings}"
+            ), 400
 
-        # Auto-detect total column
-        subtotal_column = None
-        for col in df.columns:
-            if "total" in col.lower():
-                subtotal_column = col
-                break
-        if not subtotal_column:
-            return "No total/subtotal column found.", 400
+        first_names = get_text_column(
+            df, ["First Name (Billing)", "First Name", "Billing First Name"]
+        )
+        last_names = get_text_column(
+            df, ["Last Name (Billing)", "Last Name", "Billing Last Name"]
+        )
+        emails = get_text_column(
+            df, ["Email (Billing)", "Email", "Billing Email"]
+        )
+        phones = get_text_column(
+            df, ["Phone (Billing)", "Phone", "Billing Phone"]
+        )
 
-        # Clean data
-        df["Total Clean"] = pd.to_numeric(df[subtotal_column], errors="coerce").round()
-        df["Full Name"] = (
-            df.get("First Name (Billing)", "").astype(str).str.strip() + " "
-            + df.get("Last Name (Billing)", "").astype(str).str.strip()
-        ).str.title()
-        df["Phone Clean"] = df.get("Phone (Billing)", "").apply(clean_phone_number)
+        # Convert sales amounts such as 1,520 or GH₵152 to numbers.
+        amount_values = (
+            df[amount_column]
+            .fillna("")
+            .astype(str)
+            .str.replace(",", "", regex=False)
+            .str.replace(r"[^0-9.\-]", "", regex=True)
+        )
+        total_clean = pd.to_numeric(amount_values, errors="coerce").round()
 
-        # Automatic repeat logic
+        full_names = (first_names + " " + last_names).str.replace(r"\s+", " ", regex=True).str.strip().str.title()
+        clean_phones = phones.apply(clean_phone_number)
+
+        # Preserve the existing GLOWLINK rule: every GH₵38 gives one entry.
         output_rows = []
-        for _, row in df.iterrows():
-            if pd.isna(row["Total Clean"]):
+        for index in df.index:
+            amount = total_clean.loc[index]
+            if pd.isna(amount) or amount <= 0:
                 continue
-            total_value = int(row["Total Clean"])
-            repeats = total_value // 38
-            if repeats <= 0:
-                continue
+
+            repeats = int(amount) // 38
             for _ in range(repeats):
                 output_rows.append([
-                    row["Full Name"],
-                    row["Phone Clean"],
-                    str(row.get("Email (Billing)", "")).strip(),
-                    1
+                    full_names.loc[index],
+                    clean_phones.loc[index],
+                    emails.loc[index],
+                    1,
                 ])
 
-        # Create dataframe
-        result_df = pd.DataFrame(output_rows, columns=["Full Name", "Phone", "Email", "Quantity"])
+        result_df = pd.DataFrame(
+            output_rows,
+            columns=["Full Name", "Phone", "Email", "Quantity"],
+        )
 
-        # Save to Excel
-        output_file = os.path.join(UPLOAD_FOLDER, "GLOWLINK_Repeated_Names.xlsx")
-        result_df.to_excel(output_file, index=False)
+        output_file = os.path.join(UPLOAD_FOLDER, f"GLOWLINK_Repeated_Names_{uuid.uuid4().hex}.xlsx")
+        try:
+            result_df.to_excel(output_file, index=False)
+            workbook = load_workbook(output_file)
+            worksheet = workbook.active
 
-        # Format Excel
-        wb = load_workbook(output_file)
-        ws = wb.active
-        ws.column_dimensions["A"].width = 30
-        ws.column_dimensions["B"].width = 18
-        ws.column_dimensions["C"].width = 35
-        ws.column_dimensions["D"].width = 10
+            worksheet.column_dimensions["A"].width = 30
+            worksheet.column_dimensions["B"].width = 18
+            worksheet.column_dimensions["C"].width = 35
+            worksheet.column_dimensions["D"].width = 12
 
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-            cell.alignment = Alignment(horizontal="left")
-        for row in ws.iter_rows(min_row=2):
-            for cell in row:
-                cell.alignment = Alignment(vertical="center")
-        wb.save(output_file)
+            for cell in worksheet[1]:
+                cell.font = Font(bold=True)
+                cell.alignment = Alignment(horizontal="left")
 
-        return send_file(output_file, as_attachment=True)
+            for row in worksheet.iter_rows(min_row=2):
+                for cell in row:
+                    cell.alignment = Alignment(vertical="center")
+
+            workbook.save(output_file)
+        except Exception as error:
+            app.logger.exception("Could not create output workbook")
+            return f"The sales data was read, but the result file could not be created: {error}", 500
+
+        return send_file(
+            output_file,
+            as_attachment=True,
+            download_name="GLOWLINK_Repeated_Names.xlsx",
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
     return render_template("index.html")
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=10000)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
